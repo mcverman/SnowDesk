@@ -65,19 +65,33 @@ struct Projectile {
 final class SnowScene: SKScene {
     private let screenFrame: CGRect
     private let topInset: CGFloat
-    private let bottomInset: CGFloat
+    let bottomInset: CGFloat
     private var settings: Settings { Settings.shared }
 
     var playMode = false { didSet { updateHint() } }
 
-    private var surfaces: [SurfaceKey: Surface] = [:]
-    private var active: [Surface] = []
+    var surfaces: [SurfaceKey: Surface] = [:]
+    /// Поверхности от переднего окна к заднему; земля последняя.
+    var active: [Surface] = []
     private var ghosts: [Int: (drift: Drift, time: CFTimeInterval)] = [:]
     private var occluders: [(order: Int, rect: CGRect)] = []
     private var flakes: [Flake] = []
     private var clumps: [Clump] = []
     private var projectiles: [Projectile] = []
-    private var bodies: [SnowBody] = []
+    var bodies: [SnowBody] = []
+    var visitor: Visitor?
+
+    // Настройки, прочитанные один раз (UserDefaults не читаем каждый кадр).
+    private var snowingOn = true
+    private var windMode = 3
+    private var windMul: CGFloat = 1
+    private var speedMul: CGFloat = 1
+    private var sizeMul: CGFloat = 0
+    var driftsOn = true
+    private var cursorWindOn = true
+    private var cursorDriftsOn = true
+    private var windowMaxH: CGFloat = 30
+    private var knocked: CGFloat = 0
 
     private var held: SnowBody?
     private var holdOffset = CGPoint.zero
@@ -92,14 +106,15 @@ final class SnowScene: SKScene {
     private var lastWindowsTime: CFTimeInterval = 0
     private var frameNo = 0
     private var melting: CGFloat = 0
-    private var topologyDirty = false
+    var topologyDirty = false
 
     private let driftLayer = SKNode()
     private let flakeLayer = SKNode()
-    private let bodyLayer = SKNode()
-    private let fxLayer = SKNode()
+    let bodyLayer = SKNode()
+    let fxLayer = SKNode()
     private let uiLayer = SKNode()
-    private var garlandNode: SKNode?
+    private var garland: Garland?
+    private var garlandScheme = -1
     private var hintNode: SKNode?
 
     private static let phrases = [
@@ -127,6 +142,7 @@ final class SnowScene: SKScene {
         let ground = Surface(key: .ground,
                              frame: CGRect(x: 0, y: -2000, width: size.width, height: 2000),
                              drift: Drift(width: size.width, maxHeight: 70, taper: false))
+        ground.drift.spans = [Drift.Span(x0: 0, x1: size.width, limit: .greatestFiniteMagnitude)]
         ground.order = Int.max
         ground.shape.zPosition = 0
         surfaces[.ground] = ground
@@ -141,20 +157,57 @@ final class SnowScene: SKScene {
     // MARK: - Настройки
 
     func applySettings() {
-        let density = Settings.densities[max(0, min(2, settings.intensity))]
+        let st = settings
+        snowingOn = st.snowing
+        windMode = st.wind
+        windMul = Settings.windStrengths[st.windStrength]
+        speedMul = Settings.fallSpeeds[st.fallSpeed]
+        driftsOn = st.drifts
+        cursorWindOn = st.cursorWind
+        cursorDriftsOn = st.cursorDrifts
+        windowMaxH = Settings.driftHeights[st.driftHeight]
+        for s in surfaces.values {
+            s.drift.maxHeight = s.isGround ? windowMaxH * 2.3 : windowMaxH
+            s.drift.dirty = true
+        }
+
+        let newSize = Settings.flakeSizes[st.flakeSize]
+        if newSize != sizeMul {
+            sizeMul = newSize
+            for f in flakes { f.node.removeFromParent() }
+            flakes.removeAll()
+        }
+        let density = Settings.densities[st.intensity]
         let target = Int(density * size.width * size.height / (1440 * 900))
         while flakes.count < target { flakes.append(makeFlake(randomY: true)) }
         while flakes.count > target { flakes.removeLast().node.removeFromParent() }
-        if !settings.drifts {
-            for s in active where !s.isGround { s.shape.isHidden = true }
-        } else {
-            for s in active { s.shape.isHidden = false }
+        if !snowingOn {
+            for i in flakes.indices where flakes[i].p.y > size.height {
+                flakes[i].active = false
+                flakes[i].node.isHidden = true
+            }
         }
-        buildGarland()
+        for s in active where !s.isGround { s.shape.isHidden = !driftsOn }
+
+        if !st.garland {
+            garland?.node.removeFromParent()
+            garland = nil
+        } else {
+            if garland == nil || garlandScheme != st.garlandScheme {
+                garland?.node.removeFromParent()
+                let g = Garland(width: size.width, y0: size.height - topInset - 1, scheme: st.garlandScheme)
+                fxLayer.addChild(g.node)
+                garland = g
+                garlandScheme = st.garlandScheme
+            }
+            garland?.configure(mode: st.garlandMode,
+                               speed: Settings.garlandSpeeds[st.garlandSpeed],
+                               brightness: Settings.garlandBrightness[st.garlandBrightness])
+        }
     }
 
     private func makeFlake(randomY: Bool) -> Flake {
-        let size = CGFloat.random(in: 1.6...6.5)
+        let size = CGFloat.random(in: 1.6...6.5) * sizeMul
         let big = size > 4.6 && Bool.random()
         let node = SKSpriteNode(texture: big ? Tex.crystal : Tex.soft)
         let s = size * (big ? 2.6 : 2.2)
@@ -168,7 +221,7 @@ final class SnowScene: SKScene {
                         y: randomY ? CGFloat.random(in: 0...self.size.height) : self.size.height + 20)
         node.position = p
         flakeLayer.addChild(node)
-        return Flake(node: node, p: p, vx: 0, speed: 28 + size * 13 + CGFloat.random(in: -6...6),
+        return Flake(node: node, p: p, vx: 0, speed: 28 + min(size, 9) * 13 + CGFloat.random(in: -6...6),
                      size: size, phase: CGFloat.random(in: 0...(2 * .pi)),
                      freq: CGFloat.random(in: 0.4...1.4), sway: CGFloat.random(in: 8...26),
                      active: true)
@@ -182,10 +235,10 @@ final class SnowScene: SKScene {
     }
 
     private func currentWind() -> CGFloat {
-        switch settings.wind {
-        case 1: return -30
-        case 2: return 30
-        case 3: return 38 * sin(time * 0.23) + 18 * sin(time * 0.9 + 1.3)
+        switch windMode {
+        case 1: return -30 * windMul
+        case 2: return 30 * windMul
+        case 3: return (38 * sin(time * 0.23) + 18 * sin(time * 0.9 + 1.3)) * windMul
         default: return 0
         }
     }
@@ -206,12 +259,18 @@ final class SnowScene: SKScene {
         }
 
         updateMouse(dt)
+        updateCursorDrifts()
         updateFlakes(dt)
         updateClumps(dt)
         updateBodies(dt)
+        updateVisitor(dt)
         updateProjectiles(dt)
         updateMelt(dt)
+        garland?.update(dt: dt)
         if topologyDirty { refreshRoles() }
+        if frameNo % 3 == 0 {
+            for s in active { s.drift.settle(rate: 0.06) }
+        }
         if frameNo % 2 == 0 {
             for s in active where s.drift.dirty { s.rebuildPath() }
         }
@@ -242,7 +301,7 @@ final class SnowScene: SKScene {
         for (order, w) in wins.enumerated() {
             let r = w.frame.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
             occluders.append((order, r))
-            guard settings.drifts else { continue }
+            guard driftsOn else { continue }
             guard r.maxX > 0, r.minX < size.width, r.maxY > 0, r.maxY <= size.height + 2 else { continue }
             seen.insert(w.id)
             let key = SurfaceKey.window(w.id)
@@ -255,7 +314,11 @@ final class SnowScene: SKScene {
                     shed(s, fraction: min(0.7, (speed - 1100) / 2500 + 0.15))
                     dropBodies(on: key, velocity: CGVector(dx: s.velocity.dx * 0.3, dy: max(0, s.velocity.dy * 0.3)))
                 }
-                if abs(r.width - s.frame.width) > 0.5 { s.drift.resize(width: r.width) }
+                if abs(r.width - s.frame.width) > 0.5 {
+                    // тянут за левый край — правый стоит на месте
+                    let fromLeft = abs(r.maxX - s.frame.maxX) < 0.5 && abs(r.minX - s.frame.minX) > 0.5
+                    s.drift.resize(width: r.width, fromLeft: fromLeft)
+                }
                 s.frame = r
                 s.order = order
             } else {
@@ -264,8 +327,9 @@ final class SnowScene: SKScene {
                     drift = g.drift
                     drift.resize(width: r.width)
                 } else {
-                    drift = Drift(width: r.width, maxHeight: 30, taper: true)
+                    drift = Drift(width: r.width, maxHeight: windowMaxH, taper: true)
                 }
+                drift.maxHeight = windowMaxH
                 let s = Surface(key: key, frame: r, drift: drift)
                 s.order = order
                 surfaces[key] = s
@@ -290,25 +354,31 @@ final class SnowScene: SKScene {
         }
     }
 
+    /// Какие куски верхней кромки окна видны. Кромка обрезается краями экрана и окнами,
+    /// стоящими впереди: если переднее окно закрывает саму кромку, там снега не видно;
+    /// если его нижний край висит чуть выше кромки, сугроб срезается по этому краю.
     private func computeVisibility(_ s: Surface) {
         let d = s.drift
         let top = s.top
-        let front = occluders.filter { $0.order < s.order }
-        var changed = false
-        for i in 0..<d.count {
-            let x = s.frame.minX + (CGFloat(i) + 0.5) * Drift.cell
-            var vis = x >= 0 && x <= size.width && top <= size.height + 2
-            if vis {
-                let h = d.heights[i]
-                for f in front where x >= f.rect.minX && x <= f.rect.maxX
-                    && f.rect.minY < top + h + 3 && f.rect.maxY > top - 2 {
-                    vis = false
-                    break
-                }
-            }
-            if d.visible[i] != vis { d.visible[i] = vis; changed = true }
+        let minX = s.frame.minX
+        var spans: [Drift.Span]
+        if s.isGround {
+            spans = [Drift.Span(x0: 0, x1: s.frame.width, limit: .greatestFiniteMagnitude)]
+        } else {
+            let x0 = max(0, -minX), x1 = min(s.frame.width, size.width - minX)
+            let limit = size.height - top
+            spans = x1 > x0 && limit > 0.5 ? [Drift.Span(x0: x0, x1: x1, limit: limit)] : []
         }
-        if changed { d.dirty = true }
+        let reach = d.maxHeight + 4
+        for f in occluders where f.order < s.order && !spans.isEmpty {
+            let r = f.rect
+            guard r.maxX > minX, r.minX < s.frame.maxX else { continue }
+            guard r.maxY > top - 1 else { continue }          // переднее окно целиком ниже кромки
+            let limit: CGFloat = r.minY <= top + 0.5 ? 0 : r.minY - top
+            guard limit < reach else { continue }              // висит высоко, сугроб не достаёт
+            spans = Drift.clip(spans, a: r.minX - minX, b: r.maxX - minX, limit: limit)
+        }
+        d.setSpans(spans)
     }
 
     /// Ищет поверхность, которую пересекла точка, падая от y0 к y1.
@@ -318,7 +388,7 @@ final class SnowScene: SKScene {
         var bestY = -CGFloat.greatestFiniteMagnitude
         for s in active {
             if let ex = ex, s.key == ex { continue }
-            if !settings.drifts && !s.isGround { continue }
+            if !driftsOn && !s.isGround { continue }
             guard let i = s.column(atX: x), s.drift.visible[i] else { continue }
             let sy = s.top + s.drift.heights[i]
             if y0 >= sy - 0.5 && y1 < sy && sy > bestY {
@@ -333,7 +403,7 @@ final class SnowScene: SKScene {
     private func surfaceBelow(x: CGFloat, y: CGFloat) -> (Surface, Int, CGFloat)? {
         var best: (Surface, Int, CGFloat)?
         for s in active {
-            if !settings.drifts && !s.isGround { continue }
+            if !driftsOn && !s.isGround { continue }
             guard let i = s.column(atX: x), s.drift.visible[i] else { continue }
             let sy = s.top + s.drift.heights[i]
             if sy <= y + 10 && (best == nil || sy > best!.2) { best = (s, i, sy) }
@@ -360,10 +430,21 @@ final class SnowScene: SKScene {
         d.dirty = true
     }
 
-    private func spawnClump(at p: CGPoint, amount: CGFloat, v: CGVector, origin: SurfaceKey?) {
-        guard clumps.count < 260 else { return }
+    /// Самый передний сугроб, в котором (или у самой поверхности которого) находится точка.
+    private func driftUnder(_ p: CGPoint, above: CGFloat, below: CGFloat) -> (Surface, Int)? {
+        for s in active {
+            if !driftsOn && !s.isGround { continue }
+            guard let i = s.column(atX: p.x), s.drift.visible[i] else { continue }
+            let ly = p.y - s.top
+            if ly > -below && ly < s.drift.heights[i] + above { return (s, i) }
+        }
+        return nil
+    }
+
+    func spawnClump(at p: CGPoint, amount: CGFloat, v: CGVector, origin: SurfaceKey?, small: Bool = false) {
+        guard clumps.count < 420 else { return }
         let node = SKSpriteNode(texture: Tex.soft)
-        let s = 7 + sqrt(amount) * 3
+        let s = small ? 3 + sqrt(amount) * 1.8 : 7 + sqrt(amount) * 3
         node.size = CGSize(width: s, height: s)
         node.position = p
         flakeLayer.addChild(node)
@@ -374,8 +455,8 @@ final class SnowScene: SKScene {
 
     private func updateFlakes(_ dt: CGFloat) {
         let wind = currentWind()
-        let snowing = settings.snowing
-        let cursor = settings.cursorWind && mouse.x > -9000
+        let snowing = snowingOn
+        let cursor = cursorWindOn && mouse.x > -9000
         let mouseR: CGFloat = 110
         let rate: CGFloat = 0.32
 
@@ -402,11 +483,11 @@ final class SnowScene: SKScene {
             }
             f.vx = max(-600, min(600, f.vx))
             f.p.x += f.vx * dt
-            f.p.y -= f.speed * dt
+            f.p.y -= f.speed * speedMul * dt
 
             var recycle = false
             if let (s, idx) = surfaceHit(x: f.p.x, from: prevY, to: f.p.y) {
-                if melting <= 0 { deposit(s, idx, amount: f.size * rate) }
+                if melting <= 0 { deposit(s, idx, amount: f.size * rate / max(0.6, sqrt(sizeMul))) }
                 recycle = true
             } else if f.p.y < -12 || f.p.x < -150 || f.p.x > size.width + 150 {
                 recycle = true
@@ -419,9 +500,19 @@ final class SnowScene: SKScene {
         }
     }
 
+    /// Снежинка ложится на сугроб; снег делится между соседними ячейками, чтобы слой рос ровно.
     private func deposit(_ s: Surface, _ idx: Int, amount: CGFloat) {
-        let res = s.drift.add(at: idx, amount: amount)
-        guard res.spill > 0, !s.isGround else { return }
+        let d = s.drift
+        var spill: CGFloat = 0
+        var at = idx
+        for (k, w) in [(-1, CGFloat(0.25)), (0, 0.5), (1, 0.25)] {
+            var j = idx + k
+            if j < 0 || j >= d.count || !d.visible[j] { j = idx }
+            let res = d.add(at: j, amount: amount * w)
+            if res.spill > 0 { spill += res.spill; at = res.at }
+        }
+        guard spill > 0, !s.isGround else { return }
+        let res = (spill: spill, at: at)
         if res.at < s.drift.count / 2 {
             s.spillLeft += res.spill
             if s.spillLeft > 5 {
@@ -471,7 +562,7 @@ final class SnowScene: SKScene {
         if melting > 0 {
             melting -= dt
             k = 0.9; lin = 6
-        } else if !settings.snowing {
+        } else if !snowingOn {
             lin = 0.4
         }
         guard lin > 0 else { return }
@@ -495,7 +586,7 @@ final class SnowScene: SKScene {
         return d
     }
 
-    private func root(_ b: SnowBody) -> SnowBody {
+    func root(_ b: SnowBody) -> SnowBody {
         var cur = b
         var n = 0
         while let below = cur.below, n < 30 { cur = below; n += 1 }
@@ -513,7 +604,7 @@ final class SnowScene: SKScene {
         return false
     }
 
-    private func isResting(_ b: SnowBody) -> Bool {
+    func isResting(_ b: SnowBody) -> Bool {
         let r = root(b)
         if r.held { return false }
         if case .surface = r.support { return true }
@@ -641,7 +732,7 @@ final class SnowScene: SKScene {
         return best
     }
 
-    private func topOfStack(_ b: SnowBody) -> SnowBody {
+    func topOfStack(_ b: SnowBody) -> SnowBody {
         var cur = b
         var n = 0
         while let up = bodies.first(where: { $0.below === cur }), n < 30 { cur = up; n += 1 }
@@ -652,7 +743,7 @@ final class SnowScene: SKScene {
 
     func spawnSnowman() {
         var xs: [CGFloat] = []
-        for s in active where !s.isGround && settings.drifts {
+        for s in active where !s.isGround && driftsOn {
             for i in stride(from: 12, to: s.drift.count - 12, by: 6) where s.drift.visible[i] {
                 xs.append(s.frame.minX + CGFloat(i) * Drift.cell)
             }
@@ -670,6 +761,24 @@ final class SnowScene: SKScene {
             shed(s, fraction: 1)
             dropBodies(on: s.key, velocity: CGVector(dx: CGFloat.random(in: -150...150), dy: 250))
         }
+    }
+
+    /// Мгновенно убирает весь снег с окон и с земли (снеговики остаются).
+    func clearSnow() {
+        for s in surfaces.values {
+            if s.drift.heights.contains(where: { $0 > 2 }) && s.drift.visible.contains(true) {
+                for _ in 0..<6 {
+                    let x = s.frame.minX + CGFloat.random(in: 0...s.frame.width)
+                    if x > 0 && x < size.width { puff(at: CGPoint(x: x, y: s.top + 4), count: 2) }
+                }
+            }
+            s.drift.clear()
+            s.spillLeft = 0
+            s.spillRight = 0
+        }
+        ghosts.removeAll()
+        for c in clumps { c.node.removeFromParent() }
+        clumps.removeAll()
     }
 
     func meltAll() {
@@ -703,10 +812,24 @@ final class SnowScene: SKScene {
             holdOffset = CGPoint(x: pt.x - b.p.x, y: pt.y - b.p.y)
             topologyDirty = true
         } else {
-            let b = addBody(at: pt, radius: 9)
+            // Ком лепится из снега под курсором: без снега — нет кома.
+            guard let (s, i, sy) = surfaceBelow(x: pt.x, y: pt.y), pt.y - sy < 30 else {
+                puff(at: pt, count: 3)
+                return
+            }
+            let need = CGFloat.pi * 9 * 9 / (Drift.cell * SnowScene.packing)
+            let got = s.drift.scoop(around: i, radius: 5, fraction: 0.7, limit: need)
+            let r = sqrt(got * Drift.cell * SnowScene.packing / .pi)
+            guard r >= 4 else {
+                if got > 0 { s.drift.addSpread(center: i, amount: got) }
+                puff(at: pt, count: 3)
+                return
+            }
+            puff(at: CGPoint(x: pt.x, y: sy), count: 4)
+            let b = addBody(at: CGPoint(x: pt.x, y: max(pt.y, s.top + s.drift.heights[i] + r * 0.82)), radius: r)
             b.held = true
             held = b
-            holdOffset = .zero
+            holdOffset = CGPoint(x: pt.x - b.p.x, y: pt.y - b.p.y)
         }
         heldVel = .zero
         lastDragTime = CACurrentMediaTime()
@@ -723,19 +846,29 @@ final class SnowScene: SKScene {
         heldVel = CGVector(dx: heldVel.dx * 0.5 + d.dx / dtm * 0.5, dy: heldVel.dy * 0.5 + d.dy / dtm * 0.5)
 
         // Катаем ком по снегу: он собирает снег и растёт.
+        // Весь прирост кома взят из сугроба: площадь кома растёт ровно на столько,
+        // сколько снега убыло (с небольшим коэффициентом утрамбовки), а в сугробе остаётся борозда.
         let carriesOthers = bodies.contains { $0.below === b }
         if !carriesOthers, let (s, i, sy) = surfaceBelow(x: target.x, y: target.y - b.r * 0.82) {
             let bottom = target.y - b.r * 0.82
             if bottom - sy < 8 {
-                if abs(d.dx) > 0.1 {
-                    let want = abs(d.dx) * 0.1 * (1 + b.r / 30)
-                    let rad = max(1, Int(b.r * 0.5 / Drift.cell))
-                    let got = s.drift.take(around: i, radius: rad, amount: want)
+                let dist = abs(d.dx)
+                if dist > 0.1 && b.r < SnowScene.maxBall {
+                    let rad = max(1, Int(b.r * 0.6 / Drift.cell))
+                    let contact = CGFloat(2 * rad + 1) * Drift.cell
+                    let frac = min(0.6, dist / contact * 1.3)
+                    let roomArea = .pi * (SnowScene.maxBall * SnowScene.maxBall - b.r * b.r)
+                    let got = s.drift.scoop(around: i, radius: rad, fraction: frac,
+                                            limit: roomArea / (Drift.cell * SnowScene.packing))
                     if got > 0 {
-                        b.r = min(80, sqrt(b.r * b.r + got * Drift.cell * 15 / .pi))
+                        b.r = min(SnowScene.maxBall, sqrt(b.r * b.r + got * Drift.cell * SnowScene.packing / .pi))
+                        if got > 1.5 && Int.random(in: 0..<3) == 0 {
+                            puff(at: CGPoint(x: target.x - (d.dx > 0 ? 1 : -1) * b.r * 0.8, y: sy + 2), count: 1)
+                        }
                     }
                 }
-                target.y = max(target.y, sy + b.r * 0.82)
+                let nsy = s.top + s.drift.heights[i]
+                target.y = max(target.y, nsy + b.r * 0.82)
             }
         }
         b.p = target
@@ -758,6 +891,52 @@ final class SnowScene: SKScene {
     func handleRightMouseDown(_ event: NSEvent) {
         throwSnowball(at: event.location(in: self))
     }
+
+    // MARK: - Курсор и сугробы
+
+    /// Курсор, проходя по сугробу, продавливает в нём след и сбивает немного снега.
+    private func updateCursorDrifts() {
+        guard cursorDriftsOn, mouse.x > -9000, held == nil else { return }
+        guard hypot(mouseVel.dx, mouseVel.dy) > 25 else { return }
+        guard let (s, _) = driftUnder(mouse, above: 6, below: 2) else { return }
+        let removed = s.drift.dent(x: mouse.x - s.frame.minX, y: mouse.y - s.top, radius: 9)
+        guard removed > 0.05 else { return }
+        knocked += removed
+        if knocked > 1.5 {
+            let n = knocked > 8 ? 3 : 1
+            for _ in 0..<n {
+                spawnClump(at: CGPoint(x: mouse.x + CGFloat.random(in: -4...4), y: mouse.y + 4),
+                           amount: knocked / CGFloat(n),
+                           v: CGVector(dx: mouseVel.dx * 0.3 + CGFloat.random(in: -35...35),
+                                       dy: CGFloat.random(in: 60...170) + max(0, mouseVel.dy * 0.15)),
+                           origin: nil, small: true)
+            }
+            knocked = 0
+        }
+    }
+
+    /// Клик по сугробу выбивает горсть снежинок. Точка — в глобальных координатах.
+    func knockSnow(atGlobal g: CGPoint) {
+        guard cursorDriftsOn else { return }
+        let p = CGPoint(x: g.x - screenFrame.minX, y: g.y - screenFrame.minY)
+        guard let (s, _) = driftUnder(p, above: 10, below: 4) else { return }
+        let lx = p.x - s.frame.minX
+        let removed = s.drift.dent(x: lx, y: p.y - s.top + 5, radius: 15)
+        guard removed > 0.5 else { return }
+        let surfaceY = s.top + s.drift.height(atLocalX: lx)
+        let n = max(5, min(20, Int(removed / 3)))
+        for _ in 0..<n {
+            let a = CGFloat.random(in: 0.3...(.pi - 0.3))
+            let sp = CGFloat.random(in: 150...380)
+            spawnClump(at: CGPoint(x: p.x + CGFloat.random(in: -6...6), y: surfaceY + 3),
+                       amount: removed / CGFloat(n),
+                       v: CGVector(dx: cos(a) * sp, dy: sin(a) * sp), origin: nil, small: true)
+        }
+        puff(at: CGPoint(x: p.x, y: surfaceY), count: 6)
+    }
+
+    static let packing: CGFloat = 1.3
+    static let maxBall: CGFloat = 80
 
     // MARK: - Снежки, брызги, реплики
 
@@ -826,7 +1005,7 @@ final class SnowScene: SKScene {
         ]))
     }
 
-    private func puff(at p: CGPoint, count: Int) {
+    func puff(at p: CGPoint, count: Int) {
         for _ in 0..<count {
             let n = SKSpriteNode(texture: Tex.soft)
             let s = CGFloat.random(in: 4...9)
@@ -850,7 +1029,12 @@ final class SnowScene: SKScene {
         b.wobble()
     }
 
-    private func say(_ text: String, above b: SnowBody) {
+    func say(_ text: String, above b: SnowBody) {
+        let hatExtra: CGFloat = b.hatNode != nil ? b.r * 0.7 : 0
+        say(text, at: CGPoint(x: b.p.x, y: b.p.y + b.r + hatExtra + 26))
+    }
+
+    func say(_ text: String, at p: CGPoint) {
         let label = SKLabelNode(text: text)
         label.fontName = "HelveticaNeue-Medium"
         label.fontSize = 14
@@ -864,8 +1048,7 @@ final class SnowScene: SKScene {
         let bubble = SKNode()
         bubble.addChild(bg)
         bubble.addChild(label)
-        let hatExtra: CGFloat = b.hatNode != nil ? b.r * 0.7 : 0
-        bubble.position = CGPoint(x: b.p.x, y: min(size.height - 30, b.p.y + b.r + hatExtra + 26))
+        bubble.position = CGPoint(x: max(w / 2 + 6, min(size.width - w / 2 - 6, p.x)), y: min(size.height - 30, p.y))
         bubble.setScale(0.2)
         uiLayer.addChild(bubble)
         bubble.run(.sequence([
@@ -876,80 +1059,7 @@ final class SnowScene: SKScene {
         ]))
     }
 
-    // MARK: - Гирлянда и подсказка
-
-    private func buildGarland() {
-        garlandNode?.removeFromParent()
-        garlandNode = nil
-        guard settings.garland else { return }
-        let g = SKNode()
-        g.zPosition = 5
-        let y0 = size.height - topInset - 1
-        let span: CGFloat = 150, sag: CGFloat = 18
-        let wire = CGMutablePath()
-        wire.move(to: CGPoint(x: 0, y: y0))
-        let colors: [NSColor] = [
-            NSColor(calibratedRed: 1, green: 0.25, blue: 0.3, alpha: 1),
-            NSColor(calibratedRed: 1, green: 0.8, blue: 0.2, alpha: 1),
-            NSColor(calibratedRed: 0.3, green: 0.9, blue: 0.4, alpha: 1),
-            NSColor(calibratedRed: 0.3, green: 0.6, blue: 1, alpha: 1),
-            NSColor(calibratedRed: 1, green: 0.45, blue: 0.85, alpha: 1),
-        ]
-        var x: CGFloat = 0
-        var n = 0
-        while x < size.width {
-            let p0 = CGPoint(x: x, y: y0)
-            let p1 = CGPoint(x: x + span, y: y0)
-            let c = CGPoint(x: x + span / 2, y: y0 - sag * 2)
-            wire.addQuadCurve(to: p1, control: c)
-            for k in 1...3 {
-                let t = CGFloat(k) / 4, u = 1 - t
-                let pt = CGPoint(x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x,
-                                 y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y)
-                g.addChild(makeBulb(at: pt, color: colors[n % colors.count]))
-                n += 1
-            }
-            x += span
-        }
-        let wireNode = SKShapeNode(path: wire)
-        wireNode.strokeColor = NSColor(calibratedRed: 0.12, green: 0.28, blue: 0.14, alpha: 1)
-        wireNode.lineWidth = 1.6
-        wireNode.zPosition = -1
-        g.addChild(wireNode)
-        fxLayer.addChild(g)
-        garlandNode = g
-    }
-
-    private func makeBulb(at p: CGPoint, color: NSColor) -> SKNode {
-        let bulb = SKNode()
-        bulb.position = p
-        let socket = SKShapeNode(rect: CGRect(x: -2.5, y: -4, width: 5, height: 5), cornerRadius: 1)
-        socket.fillColor = NSColor(calibratedRed: 0.12, green: 0.28, blue: 0.14, alpha: 1)
-        socket.strokeColor = .clear
-        bulb.addChild(socket)
-        let light = SKNode()
-        let glow = SKSpriteNode(texture: Tex.soft)
-        glow.size = CGSize(width: 30, height: 30)
-        glow.color = color
-        glow.colorBlendFactor = 1
-        glow.blendMode = .add
-        glow.alpha = 0.65
-        glow.position = CGPoint(x: 0, y: -10)
-        let glass = SKShapeNode(ellipseOf: CGSize(width: 7, height: 12))
-        glass.fillColor = color
-        glass.strokeColor = .clear
-        glass.position = CGPoint(x: 0, y: -10)
-        light.addChild(glow)
-        light.addChild(glass)
-        bulb.addChild(light)
-        light.run(.repeatForever(.sequence([
-            .wait(forDuration: Double.random(in: 0.3...1.6)),
-            .fadeAlpha(to: 0.3, duration: 0.25),
-            .wait(forDuration: Double.random(in: 0.2...0.9)),
-            .fadeAlpha(to: 1, duration: 0.25),
-        ])))
-        return bulb
-    }
+    // MARK: - Подсказка
 
     private func updateHint() {
         hintNode?.removeFromParent()

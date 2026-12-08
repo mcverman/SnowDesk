@@ -1,7 +1,11 @@
 #!/bin/bash
 # Собирает SnowDesk.app в папке build/. Нужны Xcode или Command Line Tools (xcode-select --install).
+# ./build_app.sh --dist  — ещё и упаковывает dist/SnowDesk.zip и dist/SnowDesk.dmg (с ярлыком «Программы»).
 set -euo pipefail
 cd "$(dirname "$0")"
+
+VERSION="1.1"
+BUILD="2"
 
 # Универсальная сборка (Apple Silicon + Intel) напрямую через swiftc
 mkdir -p .build/release
@@ -16,7 +20,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "Icon/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp ".build/release/SnowDesk" "$APP/Contents/MacOS/SnowDesk"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -27,8 +31,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>SnowDesk</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
@@ -37,5 +41,19 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "codesign пропущен"
-echo "Готово: $APP"
+echo "Готово: $APP (версия $VERSION)"
+
+if [[ "${1:-}" == "--dist" ]]; then
+    mkdir -p dist
+    rm -f dist/SnowDesk.zip dist/SnowDesk.dmg
+    ditto -c -k --sequesterRsrc --keepParent "$APP" dist/SnowDesk.zip
+
+    STAGE="$(mktemp -d)"
+    cp -R "$APP" "$STAGE/"
+    ln -s /Applications "$STAGE/Программы"
+    hdiutil create -volname "SnowDesk $VERSION" -srcfolder "$STAGE" -ov -format UDZO dist/SnowDesk.dmg >/dev/null
+    rm -rf "$STAGE"
+    echo "Упаковано: dist/SnowDesk.zip, dist/SnowDesk.dmg"
+fi
+
 echo "Запуск: open $APP"
