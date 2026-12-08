@@ -12,6 +12,8 @@ final class Surface {
     var velocity = CGVector.zero
     var spillLeft: CGFloat = 0
     var spillRight: CGFloat = 0
+    /// Сколько времени снег ссыпается с окна, ушедшего в полосу Stage Manager.
+    var collapseT: CGFloat = 0
 
     init(key: SurfaceKey, frame: CGRect, drift: Drift) {
         self.key = key
@@ -60,12 +62,24 @@ struct Projectile {
     let ctrl: CGPoint
     let to: CGPoint
     var t: CGFloat
+    /// Снежок от обычного клика: только облачко, без следа на экране.
+    var gentle = false
 }
 
 final class SnowScene: SKScene {
     private let screenFrame: CGRect
     private let topInset: CGFloat
-    let bottomInset: CGFloat
+    private(set) var bottomInset: CGFloat
+    /// Положение Dock: высота нижней полосы и ширина боковых (из NSScreen.frame и visibleFrame).
+    private var dockBottom: CGFloat = 0
+    private var dockLeft: CGFloat = 0
+    private var dockRight: CGFloat = 0
+    private var dockAutohide = false
+    /// Dock с автоскрытием сейчас выехал (курсор у края экрана): снег внизу на это время прячем.
+    private var dockPeek = false
+    private var dockCheckTime: CFTimeInterval = -100
+    private var groundMaxH: CGFloat = 36
+    private var collapsing: [Surface] = []
     private var settings: Settings { Settings.shared }
 
     var playMode = false { didSet { updateHint() } }
@@ -79,7 +93,7 @@ final class SnowScene: SKScene {
     private var clumps: [Clump] = []
     private var projectiles: [Projectile] = []
     var bodies: [SnowBody] = []
-    var visitor: Visitor?
+    var crew: GnomeCrew?
 
     // Настройки, прочитанные один раз (UserDefaults не читаем каждый кадр).
     private var snowingOn = true
@@ -90,6 +104,7 @@ final class SnowScene: SKScene {
     var driftsOn = true
     private var cursorWindOn = true
     private var cursorDriftsOn = true
+    private var clickSnowballsOn = true
     private var windowMaxH: CGFloat = 30
     private var knocked: CGFloat = 0
 
@@ -165,9 +180,11 @@ final class SnowScene: SKScene {
         driftsOn = st.drifts
         cursorWindOn = st.cursorWind
         cursorDriftsOn = st.cursorDrifts
+        clickSnowballsOn = st.clickSnowballs
         windowMaxH = Settings.driftHeights[st.driftHeight]
+        groundMaxH = Settings.groundHeights[st.groundHeight]
         for s in surfaces.values {
-            s.drift.maxHeight = s.isGround ? windowMaxH * 2.3 : windowMaxH
+            s.drift.maxHeight = s.isGround ? groundMaxH : windowMaxH
             s.drift.dirty = true
         }
 
@@ -263,7 +280,9 @@ final class SnowScene: SKScene {
         updateFlakes(dt)
         updateClumps(dt)
         updateBodies(dt)
-        updateVisitor(dt)
+        updateDock(now: now)
+        updateCollapsing(dt)
+        updateGnomes(dt)
         updateProjectiles(dt)
         updateMelt(dt)
         garland?.update(dt: dt)
@@ -300,6 +319,13 @@ final class SnowScene: SKScene {
 
         for (order, w) in wins.enumerated() {
             let r = w.frame.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
+            // Окно в полосе Stage Manager показано наклонённой миниатюрой: снег на него не кладём,
+            // а то, что уже лежало, ссыпается вниз.
+            if w.inStrip {
+                if let s = surfaces.removeValue(forKey: .window(w.id)) { startCollapse(s) }
+                ghosts[w.id] = nil
+                continue
+            }
             occluders.append((order, r))
             guard driftsOn else { continue }
             guard r.maxX > 0, r.minX < size.width, r.maxY > 0, r.maxY <= size.height + 2 else { continue }
@@ -363,7 +389,10 @@ final class SnowScene: SKScene {
         let minX = s.frame.minX
         var spans: [Drift.Span]
         if s.isGround {
-            spans = [Drift.Span(x0: 0, x1: s.frame.width, limit: .greatestFiniteMagnitude)]
+            // Сугробы внизу не заходят на боковой Dock (нижний Dock они не перекрывают: лежат над ним).
+            let x0 = dockAutohide ? 0 : dockLeft
+            let x1 = s.frame.width - (dockAutohide ? 0 : dockRight)
+            spans = x1 > x0 ? [Drift.Span(x0: x0, x1: x1, limit: .greatestFiniteMagnitude)] : []
         } else {
             let x0 = max(0, -minX), x1 = min(s.frame.width, size.width - minX)
             let limit = size.height - top
@@ -382,7 +411,7 @@ final class SnowScene: SKScene {
     }
 
     /// Ищет поверхность, которую пересекла точка, падая от y0 к y1.
-    private func surfaceHit(x: CGFloat, from y0: CGFloat, to y1: CGFloat,
+    func surfaceHit(x: CGFloat, from y0: CGFloat, to y1: CGFloat,
                             excluding ex: SurfaceKey? = nil) -> (Surface, Int)? {
         var best: (Surface, Int)?
         var bestY = -CGFloat.greatestFiniteMagnitude
@@ -892,6 +921,73 @@ final class SnowScene: SKScene {
         throwSnowball(at: event.location(in: self))
     }
 
+    // MARK: - Dock и Stage Manager
+
+    /// Раз в пару секунд пересчитывает положение Dock: сугробы внизу лежат на верхней кромке
+    /// нижнего Dock и не заходят на боковой. При автоскрытии снег внизу прячется, пока Dock выдвинут.
+    private func updateDock(now: CFTimeInterval) {
+        if now - dockCheckTime > 2 {
+            dockCheckTime = now
+            dockAutohide = WindowTracker.shared.dockAutohide
+            if let scr = NSScreen.screens.first(where: { $0.frame == screenFrame }) {
+                let f = scr.frame, vf = scr.visibleFrame
+                dockBottom = max(0, vf.minY - f.minY)
+                dockLeft = max(0, vf.minX - f.minX)
+                dockRight = max(0, f.maxX - vf.maxX)
+            }
+            bottomInset = dockBottom
+            let top = (!dockAutohide && dockBottom > 6) ? dockBottom : 0
+            if let g = surfaces[.ground], abs(g.top - top) > 0.5 {
+                g.frame = CGRect(x: 0, y: top - 2000, width: size.width, height: 2000)
+                g.shape.position = CGPoint(x: 0, y: top)
+                g.drift.dirty = true
+            }
+        }
+        guard let g = surfaces[.ground] else { return }
+        if dockAutohide && mouse.x > -9000 {
+            let band: CGFloat = 90
+            let atEdge = mouse.y < 4 || mouse.x < 4 || mouse.x > size.width - 4
+            let inDock = mouse.y < band || mouse.x < band || mouse.x > size.width - band
+            if atEdge { dockPeek = true } else if !inDock { dockPeek = false }
+        } else {
+            dockPeek = false
+        }
+        let target: CGFloat = dockPeek ? 0 : 1
+        if abs(g.shape.alpha - target) > 0.01 {
+            g.shape.alpha += (target - g.shape.alpha) * 0.25
+        }
+    }
+
+    private func startCollapse(_ s: Surface) {
+        dropBodies(on: s.key, velocity: CGVector(dx: 0, dy: 60))
+        s.collapseT = 0
+        s.velocity = .zero
+        collapsing.append(s)
+        topologyDirty = true
+    }
+
+    /// Снег с окна, ушедшего в полосу Stage Manager, плавно ссыпается вниз за ~0,7 с.
+    private func updateCollapsing(_ dt: CGFloat) {
+        guard !collapsing.isEmpty else { return }
+        active.removeAll { s in collapsing.contains { $0 === s } }
+        var i = 0
+        while i < collapsing.count {
+            let s = collapsing[i]
+            let before = Int(s.collapseT / 0.12)
+            s.collapseT += dt
+            if Int(s.collapseT / 0.12) != before { shed(s, fraction: 0.35) }
+            s.shape.alpha = max(0, 1 - s.collapseT / 0.7)
+            if s.drift.dirty { s.rebuildPath() }
+            if s.collapseT >= 0.7 {
+                shed(s, fraction: 1)
+                s.shape.removeFromParent()
+                collapsing.remove(at: i)
+                continue
+            }
+            i += 1
+        }
+    }
+
     // MARK: - Курсор и сугробы
 
     /// Курсор, проходя по сугробу, продавливает в нём след и сбивает немного снега.
@@ -915,14 +1011,25 @@ final class SnowScene: SKScene {
         }
     }
 
-    /// Клик по сугробу выбивает горсть снежинок. Точка — в глобальных координатах.
-    func knockSnow(atGlobal g: CGPoint) {
-        guard cursorDriftsOn else { return }
+    /// Клик в любом месте экрана (в обычном режиме): туда летит снежок и разбивается облачком снега.
+    /// Если снежки выключены, клик по сугробу просто выбивает из него горсть снежинок.
+    func handleGlobalClick(_ g: CGPoint) {
         let p = CGPoint(x: g.x - screenFrame.minX, y: g.y - screenFrame.minY)
-        guard let (s, _) = driftUnder(p, above: 10, below: 4) else { return }
+        if clickSnowballsOn {
+            throwSnowball(at: p, gentle: true)
+        } else {
+            knockSnow(at: p)
+        }
+    }
+
+    /// Выбивает горсть снежинок из сугроба в точке (координаты сцены).
+    @discardableResult
+    func knockSnow(at p: CGPoint) -> Bool {
+        guard cursorDriftsOn else { return false }
+        guard let (s, _) = driftUnder(p, above: 10, below: 4) else { return false }
         let lx = p.x - s.frame.minX
         let removed = s.drift.dent(x: lx, y: p.y - s.top + 5, radius: 15)
-        guard removed > 0.5 else { return }
+        guard removed > 0.5 else { return false }
         let surfaceY = s.top + s.drift.height(atLocalX: lx)
         let n = max(5, min(20, Int(removed / 3)))
         for _ in 0..<n {
@@ -933,6 +1040,7 @@ final class SnowScene: SKScene {
                        v: CGVector(dx: cos(a) * sp, dy: sin(a) * sp), origin: nil, small: true)
         }
         puff(at: CGPoint(x: p.x, y: surfaceY), count: 6)
+        return true
     }
 
     static let packing: CGFloat = 1.3
@@ -940,7 +1048,7 @@ final class SnowScene: SKScene {
 
     // MARK: - Снежки, брызги, реплики
 
-    private func throwSnowball(at target: CGPoint) {
+    private func throwSnowball(at target: CGPoint, gentle: Bool = false) {
         let fromX = max(20, min(size.width - 20, target.x + CGFloat.random(in: -260...260)))
         let from = CGPoint(x: fromX, y: -30)
         let ctrl = CGPoint(x: (from.x + target.x) / 2, y: max(from.y, target.y) + 180)
@@ -948,7 +1056,7 @@ final class SnowScene: SKScene {
         node.size = CGSize(width: 18, height: 18)
         node.position = from
         fxLayer.addChild(node)
-        projectiles.append(Projectile(node: node, from: from, ctrl: ctrl, to: target, t: 0))
+        projectiles.append(Projectile(node: node, from: from, ctrl: ctrl, to: target, t: 0, gentle: gentle))
     }
 
     private func updateProjectiles(_ dt: CGFloat) {
@@ -959,7 +1067,7 @@ final class SnowScene: SKScene {
             if pr.t >= 1 {
                 pr.node.removeFromParent()
                 projectiles.remove(at: i)
-                impact(at: pr.to, from: pr.from)
+                impact(at: pr.to, from: pr.from, gentle: pr.gentle)
                 continue
             }
             let t = pr.t, u = 1 - t
@@ -971,8 +1079,9 @@ final class SnowScene: SKScene {
         }
     }
 
-    private func impact(at pt: CGPoint, from: CGPoint) {
-        puff(at: pt, count: 10)
+    private func impact(at pt: CGPoint, from: CGPoint, gentle: Bool = false) {
+        snowCloud(at: pt)
+        if knockSnow(at: pt) { return }
         if let b = bodyHit(pt) {
             let dir: CGFloat = pt.x >= from.x ? 1 : -1
             let head = topOfStack(b)
@@ -989,6 +1098,8 @@ final class SnowScene: SKScene {
             while let c = cur { c.wobble(); cur = bodies.first { $0.below === c } }
             return
         }
+        if hitGnome(at: pt, from: from) { return }
+        guard !gentle else { return }
         let splat = SKSpriteNode(texture: Tex.splat)
         let s = CGFloat.random(in: 34...56)
         splat.size = CGSize(width: s, height: s)
@@ -1003,6 +1114,31 @@ final class SnowScene: SKScene {
                     .scaleY(to: 1.3, duration: 3.5)]),
             .removeFromParent(),
         ]))
+    }
+
+    /// Снежок разбивается: облачко снежной пыли и разлетающиеся крошки.
+    func snowCloud(at p: CGPoint) {
+        let ring = SKSpriteNode(texture: Tex.soft)
+        ring.size = CGSize(width: 22, height: 22)
+        ring.position = p
+        ring.alpha = 0.9
+        fxLayer.addChild(ring)
+        ring.run(.sequence([.group([.scale(to: 3.4, duration: 0.45), .fadeOut(withDuration: 0.45)]), .removeFromParent()]))
+        for _ in 0..<16 {
+            let n = SKSpriteNode(texture: Tex.soft)
+            let s = CGFloat.random(in: 3...8)
+            n.size = CGSize(width: s, height: s)
+            n.position = p
+            fxLayer.addChild(n)
+            let a = CGFloat.random(in: 0...(2 * .pi))
+            let d = CGFloat.random(in: 18...55)
+            n.run(.sequence([
+                .group([.moveBy(x: cos(a) * d, y: sin(a) * d, duration: 0.35),
+                        .fadeOut(withDuration: 0.6)]),
+                .removeFromParent(),
+            ]))
+            n.run(.sequence([.wait(forDuration: 0.3), .moveBy(x: 0, y: -25, duration: 0.3)]))
+        }
     }
 
     func puff(at p: CGPoint, count: Int) {

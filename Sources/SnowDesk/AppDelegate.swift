@@ -50,13 +50,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             self?.togglePlay()
         }
-        // Клик по сугробу в любом приложении выбивает горсть снежинок.
-        // Глобальный монитор кликов мыши не требует особых разрешений и ничего не перехватывает.
+        // Клик в любом месте экрана: туда летит снежок и разбивается облачком снега.
+        // Глобальный монитор кликов мыши не требует особых разрешений и ничего не перехватывает:
+        // клик, как обычно, достаётся приложению под курсором.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             guard let self = self else { return }
             let m = NSEvent.mouseLocation
-            self.overlays.first { $0.window.frame.contains(m) }?.scene.knockSnow(atGlobal: m)
+            self.overlays.first { $0.window.frame.contains(m) }?.scene.handleGlobalClick(m)
         }
+        scheduleNextVisit(first: true)
         visitTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.visitTick()
         }
@@ -75,20 +77,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return overlays.first { $0.window.frame.contains(m) } ?? overlays.first
     }
 
-    // MARK: - Пингвин
+    // MARK: - Гномики
+
+    private func scheduleNextVisit(first: Bool = false) {
+        let range = Settings.gnomeIntervals[settings.gnomeFrequency]
+        let k = first ? Double.random(in: 0.3...0.6) : 1
+        nextVisit = Date().addingTimeInterval(Double.random(in: range) * k)
+    }
 
     private func visitTick() {
-        guard settings.visitors, Date() >= nextVisit else { return }
-        nextVisit = Date().addingTimeInterval(.random(in: 150...330))
-        summonVisitor()
+        guard settings.gnomes, Date() >= nextVisit else { return }
+        scheduleNextVisit()
+        summonGnomes()
     }
 
     @discardableResult
-    private func summonVisitor() -> Bool {
-        guard !overlays.contains(where: { $0.scene.hasVisitor }) else { return false }
+    private func summonGnomes() -> Bool {
+        guard !overlays.contains(where: { $0.scene.hasCrew }) else { return false }
         let withSnowmen = overlays.filter { $0.scene.hasSnowmen }
-        let pool = (withSnowmen.isEmpty ? overlays : withSnowmen).shuffled()
-        return pool.contains { $0.scene.summonVisitor() }
+        let pool = (withSnowmen.isEmpty || Bool.random() ? overlays : withSnowmen).shuffled()
+        return pool.contains { $0.scene.summonGnomes() }
     }
 
     // MARK: - Меню
@@ -127,11 +135,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             radio("Скорость падения", Settings.fallSpeedNames, st.fallSpeed) { st.fallSpeed = $0 },
             radio("Ветер", Settings.windNames, st.wind) { st.wind = $0 },
             radio("Сила ветра", Settings.windStrengthNames, st.windStrength) { st.windStrength = $0 },
-            radio("Высота сугробов", Settings.driftHeightNames, st.driftHeight) { st.driftHeight = $0 },
+            radio("Сугробы на окнах", Settings.driftHeightNames, st.driftHeight) { st.driftHeight = $0 },
             .separator(),
-            check("Сугробы на окнах", st.drifts) { st.drifts = $0 },
+            check("Снег на окнах", st.drifts) { st.drifts = $0 },
             check("Снег разлетается от курсора", st.cursorWind) { st.cursorWind = $0 },
+            radio("Сугробы внизу (над Dock)", Settings.groundHeightNames, st.groundHeight) { st.groundHeight = $0 },
             check("Курсор оставляет следы в сугробах", st.cursorDrifts) { st.cursorDrifts = $0 },
+            check("Снежки по клику", st.clickSnowballs) { st.clickSnowballs = $0 },
             .separator(),
             ActionItem("Очистить снег") { [weak self] in self?.overlays.forEach { $0.scene.clearSnow() } },
         ]))
@@ -145,13 +155,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             radio("Яркость", Settings.garlandBrightnessNames, st.garlandBrightness) { st.garlandBrightness = $0 },
         ]))
 
-        menu.addItem(submenu("Пингвин", [
-            ActionItem("Пингвин в гостях", state: st.visitors) { [weak self] in
-                st.visitors.toggle()
-                if !st.visitors { self?.overlays.forEach { $0.scene.dismissVisitor() } }
+        menu.addItem(submenu("Снежные гномики", [
+            ActionItem("Прибегают в гости", state: st.gnomes) { [weak self] in
+                st.gnomes.toggle()
+                if st.gnomes { self?.scheduleNextVisit(first: true) } else { self?.overlays.forEach { $0.scene.dismissGnomes() } }
             },
+            radio("Частота", Settings.gnomeFrequencyNames, st.gnomeFrequency) { [weak self] in
+                st.gnomeFrequency = $0
+                self?.scheduleNextVisit(first: true)
+            },
+            .separator(),
             ActionItem("Позвать сейчас") { [weak self] in
-                if self?.summonVisitor() == false { NSSound.beep() }
+                if self?.summonGnomes() == false { NSSound.beep() }
             },
         ]))
 

@@ -48,11 +48,7 @@ if [[ "${1:-}" == "--dist" ]]; then
     rm -f dist/SnowDesk.zip dist/SnowDesk.dmg
     ditto -c -k --sequesterRsrc --keepParent "$APP" dist/SnowDesk.zip
 
-    STAGE="$(mktemp -d)"
-    cp -R "$APP" "$STAGE/"
-    ln -s /Applications "$STAGE/Программы"
-    hdiutil create -volname "SnowDesk $VERSION" -srcfolder "$STAGE" -ov -format UDZO dist/SnowDesk.dmg >/dev/null
-    rm -rf "$STAGE"
+    ./make_dmg.sh
     echo "Упаковано: dist/SnowDesk.zip, dist/SnowDesk.dmg"
 fi
 

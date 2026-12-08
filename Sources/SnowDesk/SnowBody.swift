@@ -68,12 +68,6 @@ final class SnowBody {
         rebuildDeco()
     }
 
-    /// Надевает новую шапку (4 — шапка Деда Мороза).
-    func putHat(_ type: Int) {
-        hat = type
-        if role == .head { rebuildDeco() }
-    }
-
     func wobble() {
         node.removeAction(forKey: "wobble")
         node.run(.sequence([
@@ -221,8 +215,6 @@ final class SnowBody {
             band.fillColor = NSColor(calibratedWhite: 0.96, alpha: 1); band.strokeColor = .clear
             h.addChild(band)
             h.addChild(circle(0, 1.36 * R, 0.18 * R, NSColor(calibratedWhite: 0.97, alpha: 1)))
-        case 4: // шапка Деда Мороза
-            h.addChild(SnowBody.santaHat(R))
         case 3: // ведро
             let bucket = CGMutablePath()
             bucket.move(to: CGPoint(x: -0.62 * R, y: 0.66 * R))
@@ -235,34 +227,6 @@ final class SnowBody {
         default:
             return nil
         }
-        return h
-    }
-
-    /// Красный колпак с помпоном. Его же носит в лапах пингвин.
-    static func santaHat(_ R: CGFloat) -> SKNode {
-        let h = SKNode()
-        let red = NSColor(calibratedRed: 0.86, green: 0.1, blue: 0.16, alpha: 1)
-        let white = NSColor(calibratedWhite: 0.97, alpha: 1)
-        let cap = CGMutablePath()
-        cap.move(to: CGPoint(x: -0.68 * R, y: 0.66 * R))
-        cap.addQuadCurve(to: CGPoint(x: 0.95 * R, y: 1.25 * R), control: CGPoint(x: -0.15 * R, y: 2.0 * R))
-        cap.addQuadCurve(to: CGPoint(x: 0.68 * R, y: 0.66 * R), control: CGPoint(x: 0.45 * R, y: 1.25 * R))
-        cap.closeSubpath()
-        let capNode = SKShapeNode(path: cap)
-        capNode.fillColor = red
-        capNode.strokeColor = NSColor(calibratedRed: 0.6, green: 0.05, blue: 0.1, alpha: 1)
-        capNode.lineWidth = 1
-        h.addChild(capNode)
-        let band = SKShapeNode(rect: CGRect(x: -0.8 * R, y: 0.52 * R, width: 1.6 * R, height: 0.26 * R),
-                               cornerRadius: 0.12 * R)
-        band.fillColor = white
-        band.strokeColor = .clear
-        h.addChild(band)
-        let pom = SKShapeNode(circleOfRadius: max(1, 0.17 * R))
-        pom.position = CGPoint(x: 0.95 * R, y: 1.22 * R)
-        pom.fillColor = white
-        pom.strokeColor = .clear
-        h.addChild(pom)
         return h
     }
 }

@@ -24,6 +24,8 @@ final class Settings {
     var drifts: Bool { get { bool("drifts", true) } set { d.set(newValue, forKey: "drifts") } }
     var cursorWind: Bool { get { bool("cursorWind", true) } set { d.set(newValue, forKey: "cursorWind") } }
     var cursorDrifts: Bool { get { bool("cursorDrifts", true) } set { d.set(newValue, forKey: "cursorDrifts") } }
+    var clickSnowballs: Bool { get { bool("clickSnowballs", true) } set { d.set(newValue, forKey: "clickSnowballs") } }
+    var groundHeight: Int { get { int("groundHeight", 2, Settings.groundHeightNames.count) } set { d.set(newValue, forKey: "groundHeight") } }
 
     // MARK: Гирлянда
 
@@ -33,9 +35,10 @@ final class Settings {
     var garlandSpeed: Int { get { int("garlandSpeed", 1, Settings.garlandSpeedNames.count) } set { d.set(newValue, forKey: "garlandSpeed") } }
     var garlandBrightness: Int { get { int("garlandBrightness", 2, Settings.garlandBrightnessNames.count) } set { d.set(newValue, forKey: "garlandBrightness") } }
 
-    // MARK: Гости
+    // MARK: Гномики
 
-    var visitors: Bool { get { bool("visitors", true) } set { d.set(newValue, forKey: "visitors") } }
+    var gnomes: Bool { get { bool("gnomes", true) } set { d.set(newValue, forKey: "gnomes") } }
+    var gnomeFrequency: Int { get { int("gnomeFrequency", 1, Settings.gnomeFrequencyNames.count) } set { d.set(newValue, forKey: "gnomeFrequency") } }
 
     // MARK: Варианты
 
@@ -53,8 +56,12 @@ final class Settings {
     static let windStrengths: [CGFloat] = [0.5, 1, 2]
 
     static let driftHeightNames = ["Тонкий слой", "Средние", "Высокие", "Огромные"]
-    /// Предельная высота сугроба на окне; внизу экрана — в 2,3 раза больше.
+    /// Предельная высота сугроба на окне.
     static let driftHeights: [CGFloat] = [12, 30, 48, 75]
+
+    static let groundHeightNames = ["Без сугробов", "Низкие", "Средние", "Высокие", "Огромные"]
+    /// Предельная высота сугробов внизу экрана. Они лежат над Dock, поэтому его не закрывают.
+    static let groundHeights: [CGFloat] = [0, 16, 36, 60, 100]
 
     static let garlandSchemeNames = ["Разноцветная", "Тёплый белый", "Холодный голубой", "Красно-зелёная", "Золотая", "Розово-фиолетовая"]
     static let garlandModeNames = ["Горит постоянно", "Мерцание", "Бегущие огни", "Дыхание", "Попеременно", "Волна"]
@@ -62,4 +69,7 @@ final class Settings {
     static let garlandSpeeds: [CGFloat] = [0.5, 1, 2]
     static let garlandBrightnessNames = ["25 %", "50 %", "75 %", "100 %"]
     static let garlandBrightness: [CGFloat] = [0.25, 0.5, 0.75, 1]
+
+    static let gnomeFrequencyNames = ["Редко (раз в 8–12 мин)", "Иногда (раз в 3–7 мин)", "Часто (раз в 1,5–3 мин)"]
+    static let gnomeIntervals: [ClosedRange<Double>] = [480...720, 200...400, 90...180]
 }
